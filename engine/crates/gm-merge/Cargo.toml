@@ -1,0 +1,15 @@
+[package]
+name = "gm-merge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "GameMoments 事件合并状态机：动态滑窗合并（Debounce & Extend）与时间轴打点。"
+
+[dependencies]
+gm-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+gm-core = { workspace = true }

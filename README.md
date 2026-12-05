@@ -8,6 +8,68 @@
 
 ![首页](docs/screenshots/02-home.png)
 
+## 0.3.0 引擎重构（Rust）
+
+新增 [`engine/`](engine/) 目录：一套用 Rust 重写的录制引擎，把「游戏感知」与「录制」拆成互不相识的 crate，新增游戏支持不再需要改动录制链路。
+
+```bash
+cd engine
+
+# 自检：Steam / CS2 cfg / 端口 / ffmpeg / 硬件编码器 / WGC 可用性
+cargo run --features wgc -p gm-cli -- doctor
+
+cargo run -p gm-cli -- install            # 写入 CS2 的 GSI 配置
+cargo run -p gm-cli -- serve              # 启动接收服务，实时打印识别到的事件
+cargo run --features wgc -p gm-cli -- capture --seconds 3   # 实测画面捕获
+
+cargo test --workspace                     # 160 项（基础）
+cargo test --workspace --features gm-capture/wgc  # 178 项（含 WGC）
+node e2e/serve-smoke.js                    # 端到端联调（模拟真实比赛推送 + 断言）
+
+# 真机集成验证
+cargo run --example export_smoke -p gm-engine      # 真实分段 → MP4（ffprobe 校验）
+cargo run --example encoder_probe --features wgc   # 编码器探测（含真实编码验证）
+```
+
+| 关注点 | 文档 |
+| --- | --- |
+| 架构、模块交互图、目录树、设计决策 | [docs/architecture.md](docs/architecture.md) |
+| 引擎用法、配置项、输出格式、反作弊边界 | [engine/README.md](engine/README.md) |
+| 前端（Tauri + React） | [ui/](ui/) |
+
+**解耦是编译期强制的**：`gm-capture`（录制层）里写 `use gm_trigger::...` 会直接编译失败，而不是靠文档里一句「请勿耦合」。
+
+### 核心能力
+
+| 能力 | 状态 | 说明 |
+| --- | --- | --- |
+| 游戏感知接口 | ✅ | `GameTriggerProvider` trait + `EventBus`，内置 5 款游戏元数据 |
+| CS2 GSI | ✅ 实机联调通过 | axum 回环服务（Bearer 认证、端口自动后移）、增量差分、`.cfg` 生成与 Steam 探测 |
+| 合并状态机 | ✅ | Debounce & Extend，五杀合并为一段，超上限切分不丢事件 |
+| 时间轴打点 | ✅ | 与视频同名的 `.json`，前端按此在进度条渲染高光 |
+| 环形缓冲 | ✅ | GoP 对齐、引用计数锁定、内存占用恒定（有 300 段长时间测试） |
+| 画面捕获 WGC | ✅ 已实现 | D3D11 设备、帧池、会话、零拷贝取帧、分辨率重建、释放顺序 |
+| 硬件编码 | ✅ 真机验证 | NVENC 选中、AMF 因缺 DLL 被正确跳过；含真实编码验证（防「文件是空的」） |
+| 分段 → MP4 导出 | ✅ 真机验证 | ffprobe 确认 180 帧 / 6.0 秒 / h264，`-c copy` 零重编码 |
+| 生命周期回收 | ✅ | 游戏退出延迟释放、只释放一次、空闲态兜底清空缓冲 |
+| WGC 纹理 → ffmpeg | ⏳ 未接 | 需本机 ffmpeg 支持 `d3d11` 输入设备，属下一步集成 |
+
+### 开发中抓到的真实 bug
+
+这些都是测试或实机联调暴露出来的，不是推测：
+
+1. **观战队友的五杀被当成自己的高光** —— 未配置 steamid 时把队友数据当本人。改为首帧自动锁定 + 持续比对。
+2. **`tasklist /FI` 在 Rust 子进程里失效** —— 同样命令 shell 里能过滤，argv 数组调用却返回「无匹配」。改用全量 CSV 解析。
+3. **CSV 内存字段含逗号** —— `"219,428 K"` 按逗号切分会把 PID 解析成内存值。
+4. **超上限时事件被丢弃** —— 改为切分而非丢弃，保证五杀不丢。
+5. **WGC 释放顺序颠倒会泄漏显存** —— 固定为「停会话 → 放帧池 → flush → 放设备」。
+6. **时间轴密集打点标签重叠** —— 渲染出「爆头杀3杀」，按标签实际宽度动态隐藏。
+
+前端时间轴（进度条高光打点）实机渲染：
+
+![时间轴打点](docs/screenshots/timeline-verify.png)
+
+
 ## 功能
 
 ### 已实现并实测

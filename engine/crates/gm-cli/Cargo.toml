@@ -1,0 +1,30 @@
+[package]
+name = "gm-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "GameMoments 引擎命令行：安装 GSI 配置、跑本地接收服务、回放事件、自检、实测捕获。"
+
+# 显式指定产物名：默认会用包名（gm-cli），而我们希望命令行就叫 `gm`
+[[bin]]
+name = "gm"
+path = "src/main.rs"
+
+[features]
+default = []
+# 启用 WGC 画面捕获实测（`gm capture`）
+wgc = ["gm-capture/wgc"]
+
+[dependencies]
+gm-core = { workspace = true }
+gm-trigger = { workspace = true }
+gm-merge = { workspace = true }
+gm-capture = { workspace = true }
+gm-clips = { workspace = true }
+gm-engine = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

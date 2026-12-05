@@ -1,0 +1,23 @@
+[package]
+name = "gm-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "GameMoments 编排层：把 Provider、事件总线、合并状态机与录制引擎串成完整闭环。"
+
+[features]
+default = []
+# 启用 WGC 采集后端
+wgc = ["gm-capture/wgc"]
+
+[dependencies]
+gm-core = { workspace = true }
+gm-trigger = { workspace = true }
+gm-merge = { workspace = true }
+gm-capture = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

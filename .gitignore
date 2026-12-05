@@ -24,3 +24,12 @@ tools/ffmpeg/*.gz
 
 # 本地冒烟/截图中间产物
 scratch/
+
+# Rust 引擎构建产物
+engine/target/
+ui/node_modules/
+ui/dist/
+ui/src-tauri/target/
+
+# 局部工具链（若装在工作区内）
+.rust/

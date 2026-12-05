@@ -1,0 +1,13 @@
+[package]
+name = "gm-clips"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "GameMoments 片段库：扫描、元数据读取、路径校验与文件操作（与 UI 无关）。"
+
+[dependencies]
+gm-core = { workspace = true }
+gm-merge = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
