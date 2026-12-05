@@ -66,16 +66,33 @@ impl fmt::Debug for GameId {
 ///
 /// **安全边界**：只允许下表这些「外部可观测」来源。任何需要注入 DLL、
 /// 读取游戏进程内存、Hook 图形 API 的手段都不属于允许集合。
+///
+/// # 为什么这条边界重要
+///
+/// VAC 的判据是「是否给玩家带来竞技优势」（见 Valve 官方说明）。
+/// 本项目的合法性建立在一个事实上：**它没有任何作弊能力**。
+///
+/// 一旦有人往这个枚举里加「内存读取」类的变体，整个项目就从
+/// 「录制工具」变成「作弊工具」，性质完全不同。
+///
+/// 新增变体前请确认：
+/// * 数据来自**游戏主动提供**或**公开接口**；
+/// * 不涉及进程内存读写；
+/// * 不涉及代码注入或 API Hook。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerBasis {
     /// 游戏官方 Game State Integration（CS2 / Dota 2 的 `gamestate_integration_*.cfg`）。
+    ///
+    /// Valve 官方文档明确把「收集游戏状态变化以标注录制视频」列为支持场景。
     Gsi,
     /// 游戏官方 HTTP / WebSocket 数据接口（如英雄联盟 Live Client Data API）。
     OfficialApi,
     /// 游戏官方公开日志或回放文件。
     LogFile,
     /// 仅基于捕获画面的图像识别（ROI 模板匹配 / ONNX）。
+    ///
+    /// **只读屏幕像素**，不读进程内存。
     ComputerVision,
     /// 仅基于音频特征。
     Audio,

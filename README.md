@@ -12,6 +12,12 @@
 
 新增 [`engine/`](engine/) 目录：一套用 Rust 重写的录制引擎，把「游戏感知」与「录制」拆成互不相识的 crate，新增游戏支持不再需要改动录制链路。
 
+> **安全性与封号风险**：本工具不读游戏内存、不注入 DLL、不 Hook 图形 API、不模拟输入，
+> 只用 Valve 官方 GSI 与微软 WGC。VAC 的判据是「是否提供竞技优势」，
+> 详见 [docs/anti-cheat-safety.md](docs/anti-cheat-safety.md)（含代码级审计与官方原文引用）。
+> 该边界由 `crates/gm-core/tests/anti_cheat_boundary.rs` 自动校验——一旦有人加了
+> `ReadProcessMemory` 之类的能力，测试会立刻失败。
+
 ```bash
 cd engine
 

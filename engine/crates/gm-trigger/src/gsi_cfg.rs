@@ -334,6 +334,15 @@ impl GsiConfigInstaller {
     /// 把配置写入 CS2 的 cfg 目录，返回写入路径。
     ///
     /// 已存在同名文件时先备份为 `<name>.bak`，避免覆盖用户手写的配置。
+    ///
+    /// # 为什么必须写 UTF-8 无 BOM
+    ///
+    /// Valve 官方文档明确警告：
+    /// > Make sure the configuration-file has no UTF8-BOM,
+    /// > or else the configuration-file won't load.
+    ///
+    /// 带 BOM 的文件会被 CS2 **静默忽略**——不会报错，只是永远收不到数据。
+    /// 这是最难排查的一类问题，因此这里显式断言并去掉可能的 BOM。
     pub fn install(config: &GsiConfig, cfg_dir: &Path, file_name: &str) -> EngineResult<PathBuf> {
         config.validate()?;
 
@@ -359,7 +368,14 @@ impl GsiConfigInstaller {
             })?;
         }
 
-        std::fs::write(&target, config.render()).map_err(|err| EngineError::GsiConfigWrite {
+        // 无 BOM 写入：render() 产出纯 ASCII，这里再兜底剥一次 BOM，
+        // 防止将来有人改了 render 引入非 ASCII 前缀。
+        let mut content = config.render();
+        if let Some(stripped) = content.strip_prefix('\u{feff}') {
+            content = stripped.to_owned();
+        }
+
+        std::fs::write(&target, content).map_err(|err| EngineError::GsiConfigWrite {
             path: target.display().to_string(),
             message: err.to_string(),
         })?;
@@ -434,6 +450,43 @@ mod tests {
             cfg.buffer_seconds
         );
         assert!(cfg.render().contains("\"buffer\"        \"0.10\""), "渲染值应为 0.10");
+    }
+
+    #[test]
+    fn render_has_no_bom_and_is_pure_ascii() {
+        // Valve 官方文档：配置带 UTF-8 BOM 会被 CS2 静默忽略。
+        // 这是最难排查的问题（不报错、只是收不到数据），因此必须钉死。
+        let cfg = GsiConfig::local(48123, None);
+        let text = cfg.render();
+
+        assert!(
+            text.as_bytes().first() == Some(&b'"'),
+            "文件首字节必须是双引号，不能是 BOM"
+        );
+        assert!(!text.starts_with('\u{feff}'), "不能以 BOM 开头");
+        assert!(
+            text.is_ascii(),
+            "配置内容必须是纯 ASCII（非 ASCII 内容可能引入 BOM 或编码问题）"
+        );
+    }
+
+    #[test]
+    fn install_writes_file_without_bom() {
+        let dir = std::env::temp_dir().join(format!("gm-bom-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建目录");
+
+        let cfg = GsiConfig::local(48123, None);
+        let path = GsiConfigInstaller::install(&cfg, &dir, DEFAULT_CFG_NAME).expect("安装成功");
+
+        let bytes = std::fs::read(&path).expect("读文件");
+        assert_ne!(
+            bytes.get(..3),
+            Some(&[0xEF, 0xBB, 0xBF][..]),
+            "落盘文件不能带 UTF-8 BOM（0xEF 0xBB 0xBF）"
+        );
+        assert_eq!(bytes.first(), Some(&b'"'), "首字节应为双引号");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
