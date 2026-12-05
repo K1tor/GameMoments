@@ -131,15 +131,34 @@ async fn cmd_install(args: &[String]) -> Result<(), ()> {
     };
 
     let config = GsiConfig::local(port, token);
+
+    // --dump：只打印配置内容，不写文件（用于手动安装或审查）
+    if has_flag(args, "--dump") {
+        print!("{}", config.render());
+        eprintln!("\n--- 端口 {port}，把上面内容保存为 gamestate_integration_autoclip.cfg ---");
+        eprintln!("--- 目标目录：{} ---", cfg_dir.display());
+        return Ok(());
+    }
+
     match GsiConfigInstaller::install(&config, &cfg_dir, DEFAULT_CFG_NAME) {
         Ok(path) => {
-            println!("已写入 GSI 配置：{}", path.display());
-            println!("端口：{port}");
-            println!("重启 CS2 后生效（或在大厅里重新连接一次服务器）。");
+            println!("✓ 已写入 GSI 配置：{}", path.display());
+            println!("  端口：{port}");
+            println!("  重启 CS2 后生效（或在大厅里重新连接一次服务器）。");
             Ok(())
         }
         Err(err) => {
-            eprintln!("写入失败：{err}");
+            eprintln!("✗ 写入失败：{err}");
+            // 这台机器上安全软件会拦截未签名进程写 Steam 目录（os error 5）。
+            // 与其让用户自己摸索，不如直接给出可执行的手动方案。
+            eprintln!("\n如果错误是「拒绝访问 (os error 5)」，通常是安全软件拦截了");
+            eprintln!("未签名程序写 Steam 目录。可以改为手动安装：");
+            eprintln!();
+            eprintln!("  gm install --dump > gamestate_integration_autoclip.cfg");
+            eprintln!("  然后把该文件复制到上面的目标目录。");
+            eprintln!();
+            eprintln!("或者直接运行：gm install --dump");
+            eprintln!("（会把配置打印到屏幕，并告诉你该放到哪个目录）");
             Err(())
         }
     }

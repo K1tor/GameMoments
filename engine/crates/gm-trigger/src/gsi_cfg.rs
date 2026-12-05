@@ -87,11 +87,15 @@ pub struct GsiConfig {
     pub uri: String,
     /// 认证令牌；空表示不启用 Bearer 校验。
     pub auth_token: Option<GsiAuthToken>,
-    /// 推送超时（毫秒）。CS2 建议 100~2000。
+    /// 推送超时（毫秒）：CS2 在多少毫秒内没收到 2xx 就判为失败。
     pub timeout_ms: u32,
-    /// 推送缓冲（秒）。
+    /// 事件合并窗口（秒）。
+    ///
+    /// **不是「缓存多久」**，而是「把这段时间内发生的多个事件合并成一次请求」。
+    /// 设大 → 网络请求少，但事件会延迟推送，时间轴整体错位。
+    /// 高光场景必须保持很小（0.1）。
     pub buffer_seconds: f64,
-    /// 推送节流（秒）：0 表示每帧都推。
+    /// 推送节流（秒）：两次请求之间的最小间隔，0 表示不限。
     pub throttle_seconds: f64,
     /// 是否订阅玩家本人的状态块。
     pub include_player: bool,
@@ -103,6 +107,17 @@ pub struct GsiConfig {
 
 impl GsiConfig {
     /// 生成本机默认配置。
+    ///
+    /// # 参数取值的依据
+    ///
+    /// | 字段 | 值 | 为什么 |
+    /// | --- | --- | --- |
+    /// | `timeout` | 1.0s | 服务端必须在 1 秒内回 2xx，否则 CS2 认为超时。本服务只把 body 入队就返回，远快于此 |
+    /// | `buffer` | **0.1s** | 把这段时间内的事件**合并**成一次请求。设大会让事件延迟推送，高光时间轴整体错位——这是曾经踩过的坑 |
+    /// | `throttle` | 0.1s | 限制发送频率上限，即最多 10 次/秒。足够捕捉击杀，又不会刷爆 |
+    /// | `heartbeat` | 10s | 无变化时的保活间隔，兼作「事件源是否连通」的探测 |
+    ///
+    /// 这些取值与项目里已实测通过的 .NET 版保持一致，避免两套实现行为不同。
     #[must_use]
     pub fn local(port: u16, token: Option<GsiAuthToken>) -> Self {
         Self {
@@ -110,11 +125,13 @@ impl GsiConfig {
             uri: format!("http://127.0.0.1:{port}/"),
             auth_token: token,
             timeout_ms: 1000,
-            buffer_seconds: 5.0,
+            // 关键：不是「缓存 5 秒」，而是「最多合并 0.1 秒内的事件」
+            buffer_seconds: 0.1,
             throttle_seconds: 0.1,
             include_player: true,
             include_round: true,
-            include_map: false,
+            // 解析器要用 map 块判断比赛是否在进行、确认对局上下文
+            include_map: true,
         }
     }
 
@@ -160,13 +177,17 @@ impl GsiConfig {
             self.throttle_seconds
         ));
         out.push_str(&format!("    \"heartbeat\"     \"{:.2}\"\n", 10.0));
-        out.push_str("    \"data\"\n    {\n");
 
+        // auth 与 data 同级，不在 data 里面。
+        // 依据：实测运行的 SteelSeries / PWA 配置都是这个层级；
+        // 放进 data 会导致 CS2 读不到 token，Bearer 校验永远失败。
         if let Some(token) = &self.auth_token {
-            out.push_str("        \"auth\"\n        {\n");
-            out.push_str(&format!("            \"token\" \"{}\"\n", token.as_str()));
-            out.push_str("        }\n");
+            out.push_str("    \"auth\"\n    {\n");
+            out.push_str(&format!("        \"token\" \"{}\"\n", token.as_str()));
+            out.push_str("    }\n");
         }
+
+        out.push_str("    \"data\"\n    {\n");
 
         if self.include_player {
             out.push_str("        \"player_id\"            \"1\"\n");
@@ -176,7 +197,6 @@ impl GsiConfig {
         }
         if self.include_round {
             out.push_str("        \"round\"                \"1\"\n");
-            out.push_str("        \"phase_countdowns\"     \"1\"\n");
         }
         if self.include_map {
             out.push_str("        \"map\"                  \"1\"\n");
@@ -392,11 +412,82 @@ mod tests {
     }
 
     #[test]
-    fn map_block_is_off_by_default_but_can_be_enabled() {
+    fn map_block_is_enabled_by_default() {
+        // map 块默认开启：解析器要它判断比赛阶段与对局上下文。
+        // 曾经默认关闭，但那样 round/map.phase 的信息会缺失。
         let mut cfg = GsiConfig::local(48123, None);
+        assert!(cfg.render().contains("\"map\""), "map 应默认开启");
+
+        // 仍然可以显式关掉（减小载荷体积）
+        cfg.include_map = false;
         assert!(!cfg.render().contains("\"map\""));
-        cfg.include_map = true;
-        assert!(cfg.render().contains("\"map\""));
+    }
+
+    #[test]
+    fn buffer_keeps_events_near_realtime() {
+        // 回归：buffer 是「事件合并窗口」，不是「缓存时长」。
+        // 设成 5 秒会让事件延迟 5 秒推送，高光时间轴整体错位。
+        let cfg = GsiConfig::local(48123, None);
+        assert!(
+            cfg.buffer_seconds <= 0.2,
+            "buffer 必须很小以保证事件实时性，当前 {}",
+            cfg.buffer_seconds
+        );
+        assert!(cfg.render().contains("\"buffer\"        \"0.10\""), "渲染值应为 0.10");
+    }
+
+    #[test]
+    fn auth_is_sibling_of_data_not_nested_inside() {
+        // 回归：auth 必须在顶层与 data 同级。
+        // 曾经误放进 data 里，CS2 读不到 token，Bearer 校验永远失败。
+        // 依据：SteelSeries 与 PWA 的实测运行配置都是这个层级。
+        let token = GsiAuthToken::parse("gm0123456789abcdef").expect("合法 token");
+        let cfg = GsiConfig::local(48123, Some(token));
+        let text = cfg.render();
+
+        let auth_pos = text.find("\"auth\"").expect("应含 auth");
+        let data_pos = text.find("\"data\"").expect("应含 data");
+
+        assert!(auth_pos < data_pos, "auth 必须在 data 之前出现（同级）");
+
+        // auth 块的缩进是 4 空格（顶层），不是 8 空格（嵌在 data 里）
+        let auth_line = text
+            .lines()
+            .find(|l| l.trim_start().starts_with("\"auth\""))
+            .expect("应有 auth 行");
+        let indent = auth_line.len() - auth_line.trim_start().len();
+        assert_eq!(indent, 4, "auth 应缩进 4 空格（与 data 同级），实际 {indent}");
+    }
+
+    #[test]
+    fn config_does_not_include_unverified_fields() {
+        // phase_countdowns 未在实测配置中出现过，不确定 CS2 是否支持；
+        // 加了无效字段可能让整份配置被判非法，宁可不写。
+        let cfg = GsiConfig::local(48123, None);
+        let text = cfg.render();
+        assert!(
+            !text.contains("phase_countdowns"),
+            "不应包含未经验证的字段 phase_countdowns"
+        );
+    }
+
+    #[test]
+    fn render_matches_known_working_shape() {
+        // 与实测运行的 SteelSeries 配置对比关键数值
+        let cfg = GsiConfig::local(48123, None);
+        let text = cfg.render();
+        assert!(text.contains("\"buffer\"        \"0.10\""), "buffer 应与实测值一致");
+        assert!(text.contains("\"throttle\"      \"0.10\""));
+        assert!(text.contains("\"map\""), "map 必须在 data 里（GSI 需要它）");
+        assert!(text.contains("\"round\""));
+        assert!(text.contains("\"provider\""));
+    }
+
+    #[test]
+    fn timeout_is_short_enough_for_realtime() {
+        // 服务端只入队就返回，1 秒足够；太长会让 CS2 在异常时卡更久
+        let cfg = GsiConfig::local(48123, None);
+        assert!(cfg.timeout_ms <= 2000, "timeout 不宜过大");
     }
 
     #[test]

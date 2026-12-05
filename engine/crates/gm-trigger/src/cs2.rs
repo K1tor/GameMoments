@@ -112,14 +112,21 @@ pub struct ProviderSection {
 }
 
 /// GSI 的 `round` 段。
+///
+/// # 字段依据
+///
+/// CS2 的 `round` 块**只有** `phase` / `win_team` / `bomb` 三个字段
+/// （见 cs2.poggu.me 与多个 GSI 库的结构体定义）。
+/// 曾有实现假设存在 `phase_started` 之类的回合序号字段——**并不存在**，
+/// 依赖它会导致「新回合计数归零」的判断永远不触发。
+///
+/// 因此回合切换改为从 `phase` 的状态迁移推断：
+/// `over` → `freezetime` 即为新回合开始。
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct RoundSection {
     /// 回合阶段。
     #[serde(default = "default_phase")]
     pub phase: RoundPhase,
-    /// 当前回合编号（1 起）。
-    #[serde(default)]
-    pub phase_started: u64,
     /// 获胜方（`CT` / `T`；未结算时为空）。
     #[serde(default)]
     pub win_team: Option<String>,
@@ -334,7 +341,16 @@ impl Cs2GsiProvider {
         let game = &self.game.id;
 
         // ── 回合切换：计数归零是正常现象，不是负增量
-        let new_round = new.round.phase_started != old.round.phase_started;
+        //
+        // CS2 的 `round` 块没有回合序号字段，只能从 phase 迁移推断：
+        //   phase 从 `over` 回到 `freezetime` / `live` → 上一回合已结算，这是新回合
+        //
+        // **不能用「计数变小」作判据**：观战切回自己视角时，round_kills
+        // 会从被观战者的人数掉回自己的，那是视角切换而非新回合。
+        // 早期版本曾把它当判据，结果切回本人时凭空报出 2 次击杀。
+        let new_round = old.round.phase == RoundPhase::Over
+            && matches!(new.round.phase, RoundPhase::Freezetime | RoundPhase::Live);
+
         let kills_delta = if new_round {
             new.player.round_kills
         } else {
@@ -481,16 +497,22 @@ mod tests {
     const ME: &str = "76561198000000001";
     const TEAMMATE: &str = "76561198000000002";
 
-    fn frame(steamid: &str, kills: u32, hs: u32, phase: &str, phase_started: u64) -> String {
+    /// 构造贴近真实 CS2 GSI 的载荷。
+    ///
+    /// 注意 `round` 块只有 phase / win_team / bomb —— **没有回合序号字段**。
+    /// 早期版本用了自造的 `phase_started`，测试全绿但真实游戏里根本不存在，
+    /// 导致「新回合计数归零」的判断永远不触发。这里刻意按真实协议构造。
+    fn frame(steamid: &str, kills: u32, hs: u32, phase: &str) -> String {
         format!(
             r#"{{
               "provider": {{ "name": "Counter-Strike: Global Offensive", "appid": 730, "version": 5, "steamid": "{steamid}" }},
+              "map": {{ "mode": "competitive", "name": "de_mirage", "phase": "{phase}" }},
               "player": {{
                 "steamid": "{steamid}",
                 "team": "CT",
                 "state": {{ "health": 100, "armor": 100, "round_kills": {kills}, "round_killhs": {hs}, "round_totaldmg": 0, "is_dead": false }}
               }},
-              "round": {{ "phase": "{phase}", "phase_started": {phase_started} }}
+              "round": {{ "phase": "{phase}" }}
             }}"#
         )
     }
@@ -502,7 +524,7 @@ mod tests {
     #[test]
     fn first_payload_only_reports_connection() {
         let mut p = provider();
-        let events = p.ingest(&frame(ME, 0, 0, "live", 1), Timestamp::from_secs(1)).expect("应当解析成功");
+        let events = p.ingest(&frame(ME, 0, 0, "live"), Timestamp::from_secs(1)).expect("应当解析成功");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_type, EventKind::SourceConnected);
         assert!(!events.iter().any(|e| e.event_type == EventKind::Kill));
@@ -511,8 +533,8 @@ mod tests {
     #[test]
     fn kill_increment_produces_kill_event() {
         let mut p = provider();
-        p.ingest(&frame(ME, 0, 0, "live", 1), Timestamp::from_secs(1)).unwrap();
-        let events = p.ingest(&frame(ME, 1, 1, "live", 1), Timestamp::from_secs(2)).unwrap();
+        p.ingest(&frame(ME, 0, 0, "live"), Timestamp::from_secs(1)).unwrap();
+        let events = p.ingest(&frame(ME, 1, 1, "live"), Timestamp::from_secs(2)).unwrap();
 
         let kinds: Vec<_> = events.iter().map(|e| e.event_type.clone()).collect();
         assert!(kinds.contains(&EventKind::Kill), "应有击杀，实际 {kinds:?}");
@@ -522,10 +544,10 @@ mod tests {
     #[test]
     fn spectator_teammate_kills_are_filtered_out() {
         let mut p = provider();
-        p.ingest(&frame(ME, 0, 0, "live", 1), Timestamp::from_secs(1)).unwrap();
+        p.ingest(&frame(ME, 0, 0, "live"), Timestamp::from_secs(1)).unwrap();
         // 观战队友：kills 从 0 涨到 3，但 steamid 是队友
         let events = p
-            .ingest(&frame(TEAMMATE, 3, 3, "live", 1), Timestamp::from_secs(2))
+            .ingest(&frame(TEAMMATE, 3, 3, "live"), Timestamp::from_secs(2))
             .unwrap();
         assert!(
             events.is_empty(),
@@ -536,12 +558,12 @@ mod tests {
     #[test]
     fn switching_back_from_spectating_does_not_fake_kills() {
         let mut p = provider();
-        p.ingest(&frame(ME, 0, 0, "live", 1), Timestamp::from_secs(1)).unwrap();
+        p.ingest(&frame(ME, 0, 0, "live"), Timestamp::from_secs(1)).unwrap();
         // 观战队友 3 杀（被过滤，但作为新基线）
-        p.ingest(&frame(TEAMMATE, 3, 3, "live", 1), Timestamp::from_secs(2))
+        p.ingest(&frame(TEAMMATE, 3, 3, "live"), Timestamp::from_secs(2))
             .unwrap();
         // 切回自己：kills 仍是 2，相对队友的 3 是「负增量」，不应报击杀
-        let events = p.ingest(&frame(ME, 2, 1, "live", 1), Timestamp::from_secs(3)).unwrap();
+        let events = p.ingest(&frame(ME, 2, 1, "live"), Timestamp::from_secs(3)).unwrap();
         assert!(
             !events.iter().any(|e| e.event_type == EventKind::Kill),
             "切回自己时不应凭空产生击杀，实际 {events:?}"
@@ -551,12 +573,12 @@ mod tests {
     #[test]
     fn multikill_milestones_fire_once_per_threshold() {
         let mut p = provider();
-        p.ingest(&frame(ME, 0, 0, "live", 1), Timestamp::from_secs(1)).unwrap();
+        p.ingest(&frame(ME, 0, 0, "live"), Timestamp::from_secs(1)).unwrap();
 
         let mut milestones = Vec::new();
         for total in 1..=5u32 {
             let events = p
-                .ingest(&frame(ME, total, 0, "live", 1), Timestamp::from_secs(1 + u64::from(total)))
+                .ingest(&frame(ME, total, 0, "live"), Timestamp::from_secs(1 + u64::from(total)))
                 .unwrap();
             for event in events {
                 if let EventKind::Multikill { count } = event.event_type {
@@ -570,28 +592,75 @@ mod tests {
     #[test]
     fn new_round_zeroing_does_not_emit_negative_or_fake_kills() {
         let mut p = provider();
-        p.ingest(&frame(ME, 0, 0, "live", 1), Timestamp::from_secs(1)).unwrap();
-        p.ingest(&frame(ME, 3, 2, "live", 1), Timestamp::from_secs(2)).unwrap();
+        p.ingest(&frame(ME, 0, 0, "live"), Timestamp::from_secs(1)).unwrap();
+        p.ingest(&frame(ME, 3, 2, "live"), Timestamp::from_secs(2)).unwrap();
         // 新回合，计数归零
-        let events = p.ingest(&frame(ME, 0, 0, "freezetime", 2), Timestamp::from_secs(60)).unwrap();
+        let events = p.ingest(&frame(ME, 0, 0, "freezetime"), Timestamp::from_secs(60)).unwrap();
         assert!(!events.iter().any(|e| e.event_type == EventKind::Kill));
+    }
+
+    #[test]
+    fn round_over_to_freezetime_starts_new_round() {
+        // 回归：早期用自造的 `round.phase_started` 判断回合切换，
+        // 而 CS2 的 round 块根本没有这个字段，导致判断永远失败。
+        // 现在改为从 phase 迁移推断：over → freezetime 即新回合。
+        let mut p = provider();
+        p.ingest(&frame(ME, 2, 1, "live"), Timestamp::from_secs(1)).unwrap();
+        p.ingest(&frame(ME, 2, 1, "over"), Timestamp::from_secs(2)).unwrap();
+
+        let events = p
+            .ingest(&frame(ME, 1, 0, "freezetime"), Timestamp::from_secs(60))
+            .unwrap();
+        let kills = events.iter().filter(|e| e.event_type == EventKind::Kill).count();
+        assert_eq!(kills, 1, "新回合首杀应报 1 次，实际 {kills} 次；事件：{events:?}");
+    }
+
+    #[test]
+    fn kills_decreasing_without_phase_change_is_not_a_new_round() {
+        // 计数回落**不能**当作新回合判据：观战切回自己视角时，
+        // round_kills 会从被观战者的人数掉回自己的，那是视角切换。
+        // 早期版本误把它当判据，导致切回本人时凭空报出击杀。
+        let mut p = provider();
+        p.ingest(&frame(ME, 0, 0, "live"), Timestamp::from_secs(1)).unwrap();
+        p.ingest(&frame(ME, 3, 2, "live"), Timestamp::from_secs(2)).unwrap();
+
+        // phase 仍是 live，kills 从 3 掉到 1 —— 不能报击杀
+        let events = p.ingest(&frame(ME, 1, 0, "live"), Timestamp::from_secs(3)).unwrap();
+        let kills = events.iter().filter(|e| e.event_type == EventKind::Kill).count();
+        assert_eq!(
+            kills, 0,
+            "计数回落不等于新回合（可能是视角切换），不应报击杀；实际 {kills} 次"
+        );
+    }
+
+    #[test]
+    fn round_block_matches_real_cs2_schema() {
+        // 协议契约测试：确保测试数据不再携带真实 CS2 没有的字段
+        let json = frame(ME, 1, 0, "live");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("JSON 合法");
+        let round = parsed.get("round").expect("应有 round 块");
+        assert!(
+            round.get("phase_started").is_none(),
+            "真实 CS2 round 块没有 phase_started 字段"
+        );
+        assert!(round.get("phase").is_some(), "round.phase 必须存在");
     }
 
     #[test]
     fn round_over_emits_win_or_loss_by_team() {
         let mut p = provider();
-        p.ingest(&frame(ME, 0, 0, "live", 1), Timestamp::from_secs(1)).unwrap();
+        p.ingest(&frame(ME, 0, 0, "live"), Timestamp::from_secs(1)).unwrap();
 
         let win = format!(
-            r#"{{"provider":{{"appid":730}},"player":{{"steamid":"{ME}","team":"CT","state":{{"round_kills":1,"round_killhs":0}}}},"round":{{"phase":"over","phase_started":1,"win_team":"CT"}}}}"#
+            r#"{{"provider":{{"appid":730}},"player":{{"steamid":"{ME}","team":"CT","state":{{"round_kills":1,"round_killhs":0}}}},"round":{{"phase":"over","win_team":"CT"}}}}"#
         );
         let events = p.ingest(&win, Timestamp::from_secs(100)).unwrap();
         assert!(events.iter().any(|e| e.event_type == EventKind::RoundWin));
 
         p.reset_state();
-        p.ingest(&frame(ME, 0, 0, "live", 2), Timestamp::from_secs(200)).unwrap();
+        p.ingest(&frame(ME, 0, 0, "live"), Timestamp::from_secs(200)).unwrap();
         let loss = format!(
-            r#"{{"provider":{{"appid":730}},"player":{{"steamid":"{ME}","team":"CT","state":{{"round_kills":0,"round_killhs":0}}}},"round":{{"phase":"over","phase_started":2,"win_team":"T"}}}}"#
+            r#"{{"provider":{{"appid":730}},"player":{{"steamid":"{ME}","team":"CT","state":{{"round_kills":0,"round_killhs":0}}}},"round":{{"phase":"over","win_team":"T"}}}}"#
         );
         let events = p.ingest(&loss, Timestamp::from_secs(300)).unwrap();
         assert!(events.iter().any(|e| e.event_type == EventKind::RoundLoss));
@@ -600,9 +669,9 @@ mod tests {
     #[test]
     fn bomb_state_changes_emit_objective_events() {
         let mut p = provider();
-        p.ingest(&frame(ME, 0, 0, "live", 1), Timestamp::from_secs(1)).unwrap();
+        p.ingest(&frame(ME, 0, 0, "live"), Timestamp::from_secs(1)).unwrap();
         let planted = format!(
-            r#"{{"provider":{{"appid":730}},"player":{{"steamid":"{ME}","team":"T","state":{{"round_kills":0}}}},"round":{{"phase":"live","phase_started":1,"bomb":"planted"}}}}"#
+            r#"{{"provider":{{"appid":730}},"player":{{"steamid":"{ME}","team":"T","state":{{"round_kills":0}}}},"round":{{"phase":"live","bomb":"planted"}}}}"#
         );
         let events = p.ingest(&planted, Timestamp::from_secs(50)).unwrap();
         assert!(events.iter().any(|e| e.event_type == EventKind::ObjectivePlanted));
@@ -611,7 +680,7 @@ mod tests {
     #[test]
     fn incremental_payload_with_added_block_is_merged() {
         let mut p = provider();
-        p.ingest(&frame(ME, 0, 0, "live", 1), Timestamp::from_secs(1)).unwrap();
+        p.ingest(&frame(ME, 0, 0, "live"), Timestamp::from_secs(1)).unwrap();
         // 典型增量：只带 added 里的变化
         let incremental = format!(
             r#"{{"player":{{"steamid":"{ME}","team":"CT","state":{{"round_kills":1,"round_killhs":1}}}},"added":{{"player":{{"state":{{"round_kills":1,"round_killhs":1}}}}}}}}"#
@@ -628,12 +697,12 @@ mod tests {
         // 回归：未显式配置 steamid 时（gm serve 的默认路径），
         // 观战队友的连杀曾被误当成自己的高光。
         let mut p = Cs2GsiProvider::new(None);
-        p.ingest(&frame(ME, 0, 0, "live", 1), Timestamp::from_secs(1))
+        p.ingest(&frame(ME, 0, 0, "live"), Timestamp::from_secs(1))
             .unwrap();
 
         // 队友五杀：必须被过滤
         let events = p
-            .ingest(&frame(TEAMMATE, 5, 5, "live", 1), Timestamp::from_secs(2))
+            .ingest(&frame(TEAMMATE, 5, 5, "live"), Timestamp::from_secs(2))
             .unwrap();
         assert!(
             events.is_empty(),
@@ -642,7 +711,7 @@ mod tests {
 
         // 切回本人：count 从队友的 5 回落到 2，属于「视角切换」而非击杀，不得误报
         let events = p
-            .ingest(&frame(ME, 2, 1, "live", 1), Timestamp::from_secs(3))
+            .ingest(&frame(ME, 2, 1, "live"), Timestamp::from_secs(3))
             .unwrap();
         assert!(
             !events.iter().any(|e| e.event_type == EventKind::Kill),
@@ -651,7 +720,7 @@ mod tests {
 
         // 切回之后本人的真实击杀仍然要能被识别
         let events = p
-            .ingest(&frame(ME, 3, 2, "live", 1), Timestamp::from_secs(4))
+            .ingest(&frame(ME, 3, 2, "live"), Timestamp::from_secs(4))
             .unwrap();
         assert!(
             events.iter().any(|e| e.event_type == EventKind::Kill),
@@ -662,14 +731,14 @@ mod tests {
     #[test]
     fn reset_clears_learned_steamid() {
         let mut p = Cs2GsiProvider::new(None);
-        p.ingest(&frame(ME, 0, 0, "live", 1), Timestamp::from_secs(1))
+        p.ingest(&frame(ME, 0, 0, "live"), Timestamp::from_secs(1))
             .unwrap();
         p.reset_state();
         // 重置后可以重新学习（例如换了账号/换了机器）
-        p.ingest(&frame(TEAMMATE, 0, 0, "live", 1), Timestamp::from_secs(2))
+        p.ingest(&frame(TEAMMATE, 0, 0, "live"), Timestamp::from_secs(2))
             .unwrap();
         let events = p
-            .ingest(&frame(TEAMMATE, 1, 0, "live", 1), Timestamp::from_secs(3))
+            .ingest(&frame(TEAMMATE, 1, 0, "live"), Timestamp::from_secs(3))
             .unwrap();
         assert!(events.iter().any(|e| e.event_type == EventKind::Kill));
     }
@@ -678,7 +747,7 @@ mod tests {
     fn wrong_appid_is_rejected() {
         let mut p = provider();
         let dota = format!(
-            r#"{{"provider":{{"appid":570}},"player":{{"steamid":"{ME}","state":{{"round_kills":99}}}},"round":{{"phase":"live","phase_started":1}}}}"#
+            r#"{{"provider":{{"appid":570}},"player":{{"steamid":"{ME}","state":{{"round_kills":99}}}},"round":{{"phase":"live"}}}}"#
         );
         let err = p.ingest(&dota, Timestamp::from_secs(1)).unwrap_err();
         assert!(err.contains("570"));
@@ -688,18 +757,18 @@ mod tests {
     #[test]
     fn malformed_json_does_not_corrupt_state() {
         let mut p = provider();
-        p.ingest(&frame(ME, 0, 0, "live", 1), Timestamp::from_secs(1)).unwrap();
+        p.ingest(&frame(ME, 0, 0, "live"), Timestamp::from_secs(1)).unwrap();
         assert!(p.ingest("{not json", Timestamp::from_secs(2)).is_err());
         // 状态未被污染：下一帧 kills=1 仍能被识别
-        let events = p.ingest(&frame(ME, 1, 0, "live", 1), Timestamp::from_secs(3)).unwrap();
+        let events = p.ingest(&frame(ME, 1, 0, "live"), Timestamp::from_secs(3)).unwrap();
         assert!(events.iter().any(|e| e.event_type == EventKind::Kill));
     }
 
     #[test]
     fn summarize_reports_readable_state() {
         let mut p = provider();
-        p.ingest(&frame(ME, 2, 1, "live", 1), Timestamp::from_secs(1)).unwrap();
-        let payload = GsiPayload::parse_for_test(&frame(ME, 2, 1, "live", 1));
+        p.ingest(&frame(ME, 2, 1, "live"), Timestamp::from_secs(1)).unwrap();
+        let payload = GsiPayload::parse_for_test(&frame(ME, 2, 1, "live"));
         let summary = summarize(&payload);
         assert_eq!(summary.get("本回合击杀").map(String::as_str), Some("2"));
         assert_eq!(summary.get("阶段").map(String::as_str), Some("进行中"));
