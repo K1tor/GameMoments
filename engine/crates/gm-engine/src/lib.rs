@@ -25,10 +25,12 @@ pub mod exporter;
 pub mod ffmpeg;
 pub mod naming;
 pub mod orchestrator;
+pub mod pipeline;
 pub mod session;
 
 pub use exporter::{ClipExporter, ExportOutcome, ExportRequest};
 pub use ffmpeg::{locate as locate_ffmpeg, FfmpegLocation};
 pub use naming::{ClipNaming, sanitize_component};
 pub use orchestrator::{Engine, EngineSnapshot, EngineStatus};
+pub use pipeline::{EncoderPipeline, PipelineConfig, PipelineState};
 pub use session::{CaptureSession, SessionBackend, SessionConfig, SessionStatus};

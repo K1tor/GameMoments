@@ -37,6 +37,8 @@ pub mod monitor;
 #[cfg(all(windows, feature = "wgc"))]
 pub mod process;
 #[cfg(all(windows, feature = "wgc"))]
+pub mod readback;
+#[cfg(all(windows, feature = "wgc"))]
 pub mod wgc;
 
 pub use capture::{CaptureBackend, CaptureConfig, CaptureStats, CaptureTarget, FrameRate};
@@ -47,6 +49,8 @@ pub use lifecycle::{
 pub use ring::{RingBuffer, RingStats, SavePlan, SegmentRef};
 pub use segment::{EncodedSegment, SegmentIndex, SegmentTimeline};
 
+#[cfg(all(windows, feature = "wgc"))]
+pub use readback::{ReadBackFrame, TextureReader};
 #[cfg(all(windows, feature = "wgc"))]
 pub use wgc::{CapturedFrame, WgcBackend};
 

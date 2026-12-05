@@ -44,6 +44,7 @@ async fn main() -> ExitCode {
         "doctor" => cmd_doctor(&args[1..]),
         "replay" => cmd_replay(&args[1..]),
         "capture" => cmd_capture(&args[1..]).await,
+        "record" => cmd_record(&args[1..]).await,
         "help" | "--help" | "-h" => {
             print_usage();
             Ok(())
@@ -83,7 +84,9 @@ fn print_usage() {
            serve     [--port N] [--token T]          启动接收服务并实时打印事件\n\
            doctor                                    自检环境（含 WGC 与编码器）\n\
            replay    <载荷.json>...                  回放 GSI 载荷验证规则\n\
-           capture   [--seconds N] [--monitor N]     实测画面捕获（WGC）\n",
+           capture   [--seconds N] [--monitor N]     实测画面捕获（WGC）\n\
+           record    [--seconds N] [--fps N]         录制带画面的 MP4\n\
+                     [--monitor N] [--process EXE] [--out PATH]\n",
         gm_core::ENGINE_VERSION
     );
 }
@@ -471,6 +474,180 @@ fn cmd_replay(args: &[String]) -> Result<(), ()> {
     let _ = path;
     let _ = has_flag(args, "--verbose");
     Ok(())
+}
+
+/// `record`：录制一段带画面的 MP4（保底方案：WGC → STAGING 读回 → ffmpeg stdin）。
+///
+/// 这条命令打通了「捕获 → 编码 → 文件」的完整链路。
+/// 与 `capture` 的区别：`capture` 只验证捕获能力，`record` 真的产出视频文件。
+#[cfg(all(windows, feature = "wgc"))]
+async fn cmd_record(args: &[String]) -> Result<(), ()> {
+    use gm_capture::capture::{CaptureBackend, CaptureTarget};
+    use gm_capture::{EncoderProbe, TextureReader, WgcBackend};
+    use gm_engine::pipeline::{EncoderPipeline, PipelineConfig};
+
+    let seconds: u64 = opt(args, "--seconds")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
+    let fps: u32 = opt(args, "--fps").and_then(|v| v.parse().ok()).unwrap_or(30);
+    let monitor: u32 = opt(args, "--monitor")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let exe = opt(args, "--process").map(str::to_owned);
+    let output = opt(args, "--out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let stamp = gm_engine::naming::format_timestamp(Timestamp::from_system_time(
+                std::time::SystemTime::now(),
+            ));
+            std::env::temp_dir().join(format!("GameMoments_{stamp}.mp4"))
+        });
+
+    println!("=== 画面录制（WGC + ffmpeg 管道）===\n");
+
+    // ① ffmpeg
+    let Some(ffmpeg) = gm_engine::locate_ffmpeg(None) else {
+        eprintln!("✗ 没找到 ffmpeg");
+        return Err(());
+    };
+    println!("✓ ffmpeg：{}", ffmpeg.path.display());
+
+    // ② 编码器
+    let probe = EncoderProbe::with_ffmpeg(&ffmpeg.path);
+    let caps = match probe.probe() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("✗ 编码器探测失败：{e}");
+            return Err(());
+        }
+    };
+    println!("✓ 编码器：{}", caps.selected.label());
+
+    // ③ 捕获目标
+    let target = match &exe {
+        Some(name) => CaptureTarget::Process {
+            exe_name: name.clone(),
+        },
+        None => CaptureTarget::Monitor { index: monitor },
+    };
+    println!("✓ 目标：{}", target.label());
+
+    // ④ 启动捕获
+    let mut backend = WgcBackend::new();
+    backend.set_target(target);
+    if let Err(err) = backend.start() {
+        eprintln!("✗ 捕获启动失败：{err}");
+        eprintln!("\n提示：整屏捕获在受限会话（沙箱/服务上下文）里会被拒绝。");
+        eprintln!("在用户登录的真实桌面双击运行通常不受此限。");
+        eprintln!("也可指定进程：gm record --process cs2.exe");
+        return Err(());
+    }
+    println!("✓ 捕获已启动");
+
+    // ⑤ 首帧
+    println!("\n等待首帧…");
+    let mut reader = TextureReader::new();
+    let mut first: Option<(u32, u32, Vec<u8>)> = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && first.is_none() {
+        match backend.try_acquire_frame() {
+            Ok(Some(frame)) => {
+                let (w, h) = (frame.width, frame.height);
+                if let Ok(pixels) = backend.read_frame_to_cpu(&mut reader, &frame) {
+                    first = Some((w, h, pixels.bytes));
+                }
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(4)),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+
+    let Some((width, height, first_bytes)) = first else {
+        eprintln!("✗ 5 秒内没拿到可读回的帧");
+        backend.stop();
+        return Err(());
+    };
+    println!("✓ 首帧：{width}×{height}");
+
+    // ⑥ 编码管道
+    let config = PipelineConfig {
+        width,
+        height,
+        fps,
+        bitrate: 8_000_000,
+        gop_seconds: 2,
+        output: output.clone(),
+        encoder: caps.selected.h264_name().to_owned(),
+        hardware: caps.using_hardware(),
+    };
+
+    let mut pipeline = EncoderPipeline::new(config.clone());
+    if let Err(err) = pipeline.start(&ffmpeg.path) {
+        eprintln!("✗ 编码管道启动失败：{err}");
+        backend.stop();
+        return Err(());
+    }
+    if let Err(err) = pipeline.write_frame(&first_bytes) {
+        eprintln!("✗ 写入首帧失败：{err}");
+        pipeline.abort();
+        backend.stop();
+        return Err(());
+    }
+
+    // ⑦ 录制循环
+    println!("\n录制 {seconds} 秒（{width}×{height} @ {fps}fps）…");
+    let record_deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    let frame_interval = std::time::Duration::from_millis(1000 / u64::from(fps.max(1)));
+    let mut next_frame_at = std::time::Instant::now();
+    let mut written = 1u64;
+
+    while std::time::Instant::now() < record_deadline {
+        if std::time::Instant::now() < next_frame_at {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            continue;
+        }
+        match backend.try_acquire_frame() {
+            Ok(Some(frame)) => {
+                if frame.width == width && frame.height == height {
+                    if let Ok(pixels) = backend.read_frame_to_cpu(&mut reader, &frame) {
+                        if pipeline.write_frame(&pixels.bytes).is_ok() {
+                            written += 1;
+                            next_frame_at += frame_interval;
+                        }
+                    }
+                }
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(2)),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+
+    // ⑧ 收尾
+    let finish = pipeline.finish();
+    backend.stop();
+
+    match finish {
+        Ok(_) => {
+            let size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "\n✓ 录制完成：{written} 帧 → {:.2} MB",
+                size as f64 / 1_048_576.0
+            );
+            println!("  文件：{}", output.display());
+            Ok(())
+        }
+        Err(err) => {
+            eprintln!("✗ 收尾失败：{err}");
+            Err(())
+        }
+    }
+}
+
+#[cfg(not(all(windows, feature = "wgc")))]
+async fn cmd_record(_args: &[String]) -> Result<(), ()> {
+    eprintln!("`record` 需要 Windows 且启用 wgc feature：");
+    eprintln!("  cargo run -p gm-cli --features wgc -- record --seconds 5");
+    Err(())
 }
 
 /// 供测试引用，避免导入被判为未使用。

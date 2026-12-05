@@ -176,7 +176,47 @@ flowchart LR
    改用「取完整 CSV 列表再内存比对」——顺带发现 CSV 的内存字段含逗号
    （`"219,428 K"`），简单按逗号切分会把 PID 解析成内存值。
 
-### 2.5 资源释放顺序（WGC）
+### 2.5 编码链路（保底方案：读回 + 管道）
+
+```mermaid
+flowchart LR
+    subgraph gpu["GPU 显存"]
+        SRC["源纹理<br/>DEFAULT / BGRA8"]
+        STG["暂存纹理<br/>STAGING / CPU_READ"]
+    end
+
+    subgraph cpu["CPU 内存"]
+        PIX["BGRA 字节<br/>逐行去 padding"]
+    end
+
+    subgraph enc["编码"]
+        STDIN["ffmpeg stdin<br/>-f rawvideo"]
+        NVENC["NVENC / AMF / QSV"]
+        FILE["MP4<br/>+faststart"]
+    end
+
+    SRC -->|"CopyResource"| STG
+    STG -->|"Map READ"| PIX
+    PIX -->|"write_all"| STDIN
+    STDIN --> NVENC --> FILE
+
+    STG -.->|"复用，不每帧重建"| STG
+
+    style STG fill:#3d2f1f
+    style PIX fill:#1e4620
+```
+
+**为什么不是 `ffmpeg.exe -f d3d11`**：跨进程传递 `ID3D11Texture2D` 指针不可行
+（不同进程的 D3D11 设备不共享资源）。要走真零拷贝必须用 FFmpeg C API 的
+`AV_HWDEVICE_TYPE_D3D11VA`，那需要 FFmpeg 开发头文件与 shared 库。
+
+**保底方案的两个关键正确性点**：
+
+1. **行距**：D3D11 每行对齐到 256 字节。1920 宽无 padding，1366 宽会被补齐。
+   整块拷贝会得到倾斜画面——必须逐行拷贝。
+2. **收尾**：不关 stdin，ffmpeg 不会写 `moov` box，MP4 无法播放。
+
+### 2.6 资源释放顺序（WGC）
 
 ```
 stop()
@@ -189,7 +229,7 @@ stop()
 顺序颠倒会怎样：先放设备 → 帧池析构时持有的纹理句柄已失效 → 显存不回收。
 这正是商业录制软件「僵尸显存」的常见成因。
 
-### 2.6 编码器选型
+### 2.7 编码器选型
 
 ```mermaid
 flowchart TD
@@ -243,6 +283,7 @@ GameMoments/
 │  │  │     ├─ capture.rs           捕获后端抽象 + MockBackend + FrameInfo
 │  │  │     ├─ encoder.rs           硬件编码器探测（NVENC/AMF/QSV/MF/x264）
 │  │  │     ├─ wgc.rs               ★ WGC 真实实现（wgc feature）
+│  │  │     ├─ readback.rs          ★ STAGING 纹理读回（wgc feature）
 │  │  │     ├─ monitor.rs           ★ 显示器枚举（wgc feature）
 │  │  │     └─ process.rs           ★ 进程/窗口查找（wgc feature）
 │  │  │  └─ examples/
@@ -253,8 +294,15 @@ GameMoments/
 │  │  │  └─ src/
 │  │  │     ├─ orchestrator.rs      Engine：全链路缝合 + 快照
 │  │  │     ├─ session.rs           ★ 采集会话：捕获 → 分段 → 缓冲
+│  │  │     ├─ pipeline.rs          ★ 编码管道：BGRA → ffmpeg stdin → MP4
+│  │  │     ├─ ffmpeg.rs            ffmpeg 定位（程序目录/环境变量/逐级向上/PATH）
 │  │  │     ├─ exporter.rs          ffmpeg -c copy 拼接 + 元数据落盘
 │  │  │     └─ naming.rs            Windows 安全命名 + 时间戳格式化
+│  │  │  └─ examples/
+│  │  │     ├─ pipeline_smoke.rs    合成帧 → MP4（不需捕获权限，验证编码链路）
+│  │  │     ├─ capture_to_mp4.rs    真实捕获 → MP4（需桌面权限）
+│  │  │     ├─ export_smoke.rs      真实分段 → MP4 + 元数据
+│  │  │     └─ encoder_probe.rs     编码器探测真机验证
 │  │  │
 │  │  ├─ gm-clips/                  片段库文件操作（与 UI 无关）
 │  │  └─ gm-cli/                    命令行（install/uninstall/serve/doctor/replay/capture）
@@ -365,13 +413,15 @@ GSI 是**游戏主动推给我们**的。若通道满时阻塞，接收端变慢
 | 项 | 状态 | 说明 |
 | --- | --- | --- |
 | WGC 捕获 | ✅ 已实现并编译验证 | 设备/帧池/会话/取帧/分辨率重建/释放顺序全部就位 |
-| WGC 真机抓帧 | ⚠️ 环境受限 | 本机沙箱会话下整屏捕获返回 `E_ACCESSDENIED`；真实桌面双击运行不受限 |
+| **纹理读回** | ✅ 已实现并测试 | STAGING + CopyResource + 逐行去 padding（有数学单测） |
+| **编码管道** | ✅ 真机验证出片 | 合成帧 90 帧 → ffprobe 确认 h264/90 帧/3.0 秒/1280×720 |
 | 进程/窗口查找 | ✅ 已实现并测试 | 修掉了 `tasklist /FI` 与 CSV 逗号两个真实 bug |
 | 编码器探测 | ✅ 真机验证 | NVENC 选中、AMF 因缺 DLL 被正确跳过、QSV/MF 通过 |
 | ffmpeg 定位 | ✅ 已实现并测试 | 程序目录 / 环境变量 / 逐级向上 / PATH，每步都实际执行验证 |
 | 分段 → MP4 导出 | ✅ 真机验证 | ffprobe 确认 `h264` / `180 帧` / `duration=6.0`，三段拼接正确且未重编码 |
 | 捕获 → 环形缓冲 | ✅ 已接通并测试 | `CaptureSession` 产出分段，`Engine::tick` 自动吸收 |
-| WGC 纹理 → ffmpeg | ⏳ 未接 | `try_acquire_frame` 已返回 `ID3D11Texture2D`，但喂给 ffmpeg 的 `-f d3d11` 输入需要本机 ffmpeg 支持该输入设备，属下一步集成 |
+| WGC 真机抓帧 | ⚠️ 环境受限 | 本机沙箱会话下整屏捕获返回 `E_ACCESSDENIED`；真实桌面双击运行不受限 |
+| 零拷贝编码 | ⏳ 未做 | 需 `ffmpeg-next` + FFmpeg 开发头文件；当前用保底方案 |
 | DDA / GDI 回退 | ⏳ 未写 | `CaptureBackend` 抽象就绪；WGC 不可用时当前落到 `MockBackend` |
 | 多音轨 | ⏳ 未接 Rust 侧 | 依赖 ffmpeg 混流；轨道分离在导出参数层实现 |
 | Tauri 前端 | ✅ 骨架可构建 | `tsc` 零错误、`vite build` 通过、时间轴算法单测 7 项 |

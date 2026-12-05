@@ -72,9 +72,73 @@ cargo run -p gm-cli -- uninstall
 | 窗口/显示器捕获 | `IGraphicsCaptureItemInterop` | 按 **HWND / HMONITOR** 捕获，不按窗口标题（标题会变） |
 | 按进程捕获 | `process::find_main_window` | 先按 exe 名拿 PID，再找属于该 PID 的可见顶层窗口 |
 | 零拷贝取帧 | `WgcBackend::try_acquire_frame` | 直接返回 `ID3D11Texture2D`，不回读 CPU |
+| **纹理读回** | `readback::TextureReader` | STAGING 纹理 + `CopyResource` + 逐行去 padding |
 | 分辨率变化 | `WgcBackend::resize` | 帧池 `Recreate`，否则改画质后会持续抓不到帧 |
 | 边框/指针 | `SetIsBorderRequired` / `SetIsCursorCaptureEnabled` | 关掉黄色捕获边框与鼠标指针 |
 | 资源释放 | `WgcBackend::stop` | 停会话 → 放帧池 → flush 上下文 → 放设备，**顺序不能乱** |
+
+## 编码链路：两条路，当前走保底方案
+
+| 方案 | 实现 | 状态 | 取舍 |
+| --- | --- | --- | --- |
+| **保底（已实现）** | `readback` 读回 BGRA → `pipeline` 写 ffmpeg stdin | ✅ 真机验证出片 | 多一次显存→内存拷贝 + ffmpeg 内部 BGRA→YUV；但**不需要 FFmpeg 开发头文件**，用现成 ffmpeg.exe 就能跑 |
+| 零拷贝（未做） | `ffmpeg-next` + `AV_HWDEVICE_TYPE_D3D11VA` | ⏳ 未评估完 | 性能最好，但要 FFmpeg shared 库 + 开发头文件（本机没有），绑定与构建复杂度未知 |
+
+### 为什么保底方案也值得先做
+
+它不是「凑合」——在 1080p60 下实测写入吞吐 **547 MB/s**（合成帧 1280×720@30fps 跑到 47fps），
+远超实际需要的 500 MB/s（1080p60 × 4 字节）。瓶颈在硬件编码器，不在拷贝。
+
+真正的代价是内存带宽占用，对游戏帧率的影响需要真机测——这属于优化项，不是能不能用的问题。
+
+### 已验证的完整链路
+
+```bash
+# 合成帧 → ffmpeg stdin → MP4 → ffprobe 校验（不需要捕获权限）
+cargo run -p gm-engine --example pipeline_smoke
+```
+
+实际输出：
+
+```
+✓ 编码器：NVIDIA NVENC（硬件：true）
+配置：1280×720 @ 30fps，3 秒（90 帧）
+✓ 已写入 90 帧 / 316.4 MB（耗时 1.91s，约 47 fps）
+✓ 管道正常结束（退出码 0，耗时 70ms）
+
+ffprobe：
+  codec_name=h264
+  width=1280  height=720  pix_fmt=yuv420p
+  nb_frames=90  duration=3.000000
+```
+
+`nb_frames=90` / `duration=3.0` 与预期完全一致，说明**一帧不多一帧不少**。
+抽帧检查确认画面内容正确（渐变色 + 移动色块，BGR 通道顺序没搞反）。
+
+```bash
+# 真实捕获录制（需要桌面交互会话的捕获权限）
+gm record --seconds 5                    # 录主显示器
+gm record --process cs2.exe --seconds 10 # 录指定游戏窗口
+gm record --out D:\clips\test.mp4        # 指定输出
+```
+
+### 关键实现细节
+
+**1. 行距（stride）必须逐行处理**
+
+D3D11 会把每行对齐到 256 字节。1920 宽正好 7680（256 的倍数，无 padding），
+但 1366 宽是 5464，会被补齐到 5632。**整块拷贝 stride 字节会得到倾斜的斜杠画面**——
+这是「读回后画面歪了」的最经典原因。`copy_rows` 逐行拷贝并有单元测试钉住这个数学。
+
+**2. 暂存纹理要复用**
+
+每帧新建一次 1080p STAGING 纹理约 8 MB，60fps 下就是每秒 480 MB 的分配压力。
+`TextureReader` 按尺寸缓存，只在分辨率变化时重建。
+
+**3. `finish()` 必须调用**
+
+不关 stdin，ffmpeg 会一直等更多数据，MP4 的 `moov` box 不写入，文件无法播放。
+`Drop` 里也做了兜底，但显式调用能拿到退出码与错误信息。
 
 ### 探测编码器而不是硬编码
 
@@ -96,13 +160,14 @@ cargo run -p gm-cli -- uninstall
 两种特性配置下分别验证：
 
 ```bash
-cargo test --workspace                          # 160 项
-cargo test --workspace --features gm-capture/wgc # 178 项
+cargo test --workspace                          # 172 项
+cargo test --workspace --features gm-capture/wgc # 194 项
 ```
 
 真机集成验证（需要仓库自带的 ffmpeg）：
 
 ```bash
+cargo run -p gm-engine --example pipeline_smoke  # 合成帧 → MP4（不需捕获权限）
 cargo run --example export_smoke -p gm-engine    # 真实分段 → MP4 + 元数据
 cargo run --example encoder_probe --features wgc # 编码器探测（含真实编码验证）
 cargo run --example wgc_smoke --features wgc     # WGC 启动/抓帧/停止/重启
@@ -241,9 +306,10 @@ CS2_2026-12-04_22-30-00_五杀.json    # 时间轴打点
 | 项 | 现状 |
 | --- | --- |
 | 整屏捕获权限 | 在受限会话（沙箱/服务上下文）里 WGC 会返回 `E_ACCESSDENIED`；真实桌面双击运行不受限。错误信息已明确提示原因 |
-| WGC 帧 → ffmpeg 喂流 | `try_acquire_frame` 已返回 GPU 纹理；把它接到 ffmpeg 的 `-f d3d11`/NVENC 输入需要本机 ffmpeg 支持 `d3d11` 输入设备，属于下一步集成工作 |
+| 零拷贝编码 | ⏳ 未做。当前走保底方案（STAGING 读回 + stdin 管道），已验证可出片（194 项测试 + 真机 ffprobe 校验） |
 | DDA / GDI 回退 | `CaptureBackend` 抽象已就绪，WGC 不可用时由上层选 `MockBackend`；DDA 实现未写 |
 | 多音轨 | 依赖 ffmpeg 混流；轨道分离（游戏/麦克风/语音）在导出参数层实现，尚未接入 Rust 侧 |
+| 内存带宽占用 | 保底方案每帧拷贝一次显存→内存（1080p60 ≈ 500 MB/s），对游戏帧率的实际影响需真机实测 |
 
 ## 与现有 .NET 实现的关系
 

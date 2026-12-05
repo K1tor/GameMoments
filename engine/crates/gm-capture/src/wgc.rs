@@ -462,9 +462,6 @@ impl WgcBackend {
     ///
     /// 不做这一步的话，改分辨率之后会一直收到错误而抓不到画面。
     pub fn resize(&self, new_size: SizeInt32) -> Result<(), String> {
-        if !self.is_running() {
-            return Err("捕获未运行".to_owned());
-        }
 
         let d3d_guard = self.d3d.lock().map_err(|_| "设备锁失效")?;
         let Some(d3d) = d3d_guard.as_ref() else {
@@ -537,6 +534,24 @@ impl CapturedFrame {
     #[must_use]
     pub fn pixel_count(&self) -> u64 {
         u64::from(self.width) * u64::from(self.height)
+    }
+}
+
+impl WgcBackend {
+    /// 把一帧读回 CPU 内存（BGRA 字节流）。
+    ///
+    /// 这是「保底编码方案」的入口：读回后可以喂给外部 ffmpeg 的 stdin。
+    /// 相比零拷贝直通编码器，多了一次显存→内存拷贝，但不需要 FFmpeg 开发头文件。
+    pub fn read_frame_to_cpu(
+        &self,
+        reader: &mut crate::readback::TextureReader,
+        frame: &CapturedFrame,
+    ) -> Result<crate::readback::ReadBackFrame, String> {
+        let d3d_guard = self.d3d.lock().map_err(|_| "D3D11 设备锁失效".to_owned())?;
+        let Some(d3d) = d3d_guard.as_ref() else {
+            return Err("D3D11 设备已释放".to_owned());
+        };
+        reader.read_back(&d3d.device, &d3d.context, &frame.texture, frame.width, frame.height)
     }
 }
 
