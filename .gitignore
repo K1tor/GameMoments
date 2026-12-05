@@ -33,3 +33,6 @@ ui/src-tauri/target/
 
 # 局部工具链（若装在工作区内）
 .rust/
+
+# 真机验证产物（体积大，可本地重新生成）
+docs/verify/*.mp4
